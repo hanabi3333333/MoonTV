@@ -3,7 +3,7 @@
 import { CheckCircle, Heart, Link, PlayCircleIcon } from 'lucide-react';
 import Image from 'next/image';
 import { useRouter } from 'next/navigation';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   deleteFavorite,
@@ -57,8 +57,15 @@ export default function VideoCard({
 }: VideoCardProps) {
   const router = useRouter();
   const [favorited, setFavorited] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
-  const [imageError, setImageError] = useState(false);
+
+  // 图片状态与海报地址绑定，海报切换时在渲染期同步（不进 useEffect）。
+  // 这样首次挂载不会有一个 effect 把已经提前触发的 onLoad 结果覆盖掉。
+  const [imageStatus, setImageStatus] = useState(() => ({
+    src: items?.[0]?.poster ?? poster,
+    loading: true,
+    error: false,
+  }));
+  const posterBoxRef = useRef<HTMLDivElement | null>(null);
 
   const isAggregate = from === 'search' && !!items?.length;
 
@@ -113,11 +120,46 @@ export default function VideoCard({
       : 'tv'
     : type;
 
-  // 海报变化时重置加载/失败状态，避免复用卡片时沿用上一张的状态
+  // 海报变化时立即重置状态，避免卡片复用时沿用上一张海报的加载/失败状态。
+  // 放在渲染期而不是 useEffect：effect 会在首次挂载时无条件把 isLoading 改回 true，
+  // 而缓存命中的图片往往在 hydration 前就 load 完了，之后不会再触发第二次 load，
+  // 结果就是图片被永久留在 opacity-0，刷新后才显示。
+  if (imageStatus.src !== actualPoster) {
+    setImageStatus({ src: actualPoster, loading: true, error: false });
+  }
+
+  const isLoading = imageStatus.loading;
+  const imageError = imageStatus.error;
+  const imageSrc = imageError
+    ? '/poster-fallback.svg'
+    : processImageUrl(imageStatus.src);
+
+  // 缓存命中时浏览器可能在 React 接管之前就完成了加载，load 事件会丢失。
+  // 直接读 <img> 的真实状态补上；再留一个超时兜底，保证骨架屏不会永久遮住海报。
   useEffect(() => {
-    setImageError(false);
-    setIsLoading(true);
-  }, [actualPoster]);
+    const img = posterBoxRef.current?.querySelector('img');
+    if (img?.complete) {
+      if (img.naturalWidth > 0) {
+        setImageStatus((s) => (s.loading ? { ...s, loading: false } : s));
+      } else if (!imageError) {
+        setImageStatus((s) => ({ ...s, loading: false, error: true }));
+      }
+      return;
+    }
+
+    // 极端情况（load / error 事件都丢失）：最多 4s 后直接显示，失败则切占位图
+    const timer = setTimeout(() => {
+      const current = posterBoxRef.current?.querySelector('img');
+      setImageStatus((s) => {
+        if (!s.loading) return s;
+        if (current?.complete && current.naturalWidth === 0 && !s.error) {
+          return { ...s, loading: false, error: true };
+        }
+        return { ...s, loading: false };
+      });
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [imageSrc, imageError]);
 
   // 获取收藏状态
   useEffect(() => {
@@ -287,21 +329,30 @@ export default function VideoCard({
       onClick={handleClick}
     >
       {/* 海报容器 */}
-      <div className='relative aspect-[2/3] overflow-hidden rounded-lg'>
+      <div
+        ref={posterBoxRef}
+        className='relative aspect-[2/3] overflow-hidden rounded-lg'
+      >
         {/* 骨架屏 */}
         {isLoading && <ImagePlaceholder aspectRatio='aspect-[2/3]' />}
         {/* 图片 */}
         <Image
-          src={imageError ? '/poster-fallback.svg' : processImageUrl(actualPoster)}
+          key={imageSrc}
+          src={imageSrc}
           alt={imageError ? '' : actualTitle}
           fill
           className={`object-cover ${isLoading ? 'opacity-0' : 'opacity-100'}`}
           referrerPolicy='no-referrer'
-          onLoad={() => setIsLoading(false)}
-          onError={() => {
-            setImageError(true);
-            setIsLoading(false);
-          }}
+          onLoad={() =>
+            setImageStatus((s) => (s.loading ? { ...s, loading: false } : s))
+          }
+          onError={() =>
+            setImageStatus((s) =>
+              s.loading || !s.error
+                ? { ...s, loading: false, error: true }
+                : s
+            )
+          }
         />
 
         {/* 悬浮遮罩 */}

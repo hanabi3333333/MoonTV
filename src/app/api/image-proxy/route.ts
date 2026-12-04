@@ -23,15 +23,32 @@ const CACHE_HEADERS = {
   'Vercel-CDN-Cache-Control': 'public, s-maxage=604800',
 };
 
+// 失败响应绝不缓存。原先占位图带 max-age=60，上游一次偶发超时就会被浏览器 /
+// CDN 固化一分钟，表现正是「第一次打开没海报，刷新一下才出现」。
+const NO_STORE_HEADERS = {
+  'Content-Type': 'image/svg+xml; charset=utf-8',
+  'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+  'CDN-Cache-Control': 'no-store',
+  'Vercel-CDN-Cache-Control': 'no-store',
+  Pragma: 'no-cache',
+};
+
+const UPSTREAM_TIMEOUT_MS = 7000;
+const MAX_ATTEMPTS = 2;
+const MIN_IMAGE_BYTES = 128;
+const ALLOWED_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/svg+xml',
+  'image/bmp',
+  'image/x-icon',
+]);
+
 function fallback(): Response {
-  return new Response(FALLBACK_SVG, {
-    status: 200,
-    headers: {
-      'Content-Type': 'image/svg+xml; charset=utf-8',
-      // 占位图只短缓存，避免上游临时故障被 CDN 固化
-      'Cache-Control': 'public, max-age=60, s-maxage=60',
-    },
-  });
+  return new Response(FALLBACK_SVG, { status: 200, headers: NO_STORE_HEADERS });
 }
 
 /** 阻断内网 / 云元数据地址，避免该端点被当作 SSRF 跳板 */
@@ -74,6 +91,70 @@ function refererFor(url: URL): string {
     : `${url.protocol}//${url.host}/`;
 }
 
+function hasMagic(bytes: Uint8Array, magic: number[], offset = 0): boolean {
+  return magic.every((b, i) => bytes[offset + i] === b);
+}
+
+/** 校验响应体确实是图片，防止豆瓣 418 把十几字节的错误页伪装成 image/jpeg 后被长期缓存 */
+function looksLikeImage(bytes: Uint8Array, contentType: string): boolean {
+  if (contentType === 'image/svg+xml') {
+    const head = new TextDecoder().decode(bytes.slice(0, 64));
+    return /^\s*(<\?xml|<svg)/i.test(head);
+  }
+
+  if (hasMagic(bytes, [0xff, 0xd8, 0xff])) return true; // JPEG
+  if (hasMagic(bytes, [0x89, 0x50, 0x4e, 0x47])) return true; // PNG
+  if (hasMagic(bytes, [0x47, 0x49, 0x46, 0x38])) return true; // GIF
+  if (hasMagic(bytes, [0x42, 0x4d])) return true; // BMP
+  if (hasMagic(bytes, [0x52, 0x49, 0x46, 0x46]) && hasMagic(bytes, [0x57, 0x45, 0x42, 0x50], 8)) {
+    return true; // WEBP
+  }
+  if (hasMagic(bytes, [0x66, 0x74, 0x79, 0x70], 4)) return true; // AVIF / HEIF
+
+  // 未知二进制格式：只要不是 HTML / JSON 错误页就放行，避免误杀小众图床
+  const head = new TextDecoder().decode(bytes.slice(0, 32));
+  return !/^\s*(<!doctype|<html|\{|<)/i.test(head);
+}
+
+async function fetchImage(
+  url: string,
+  referer: string
+): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
+  try {
+    const imageResponse = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Referer: referer,
+        'User-Agent': UA,
+        Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+      },
+    });
+
+    const contentType = (imageResponse.headers.get('content-type') || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    if (!imageResponse.ok || !ALLOWED_IMAGE_TYPES.has(contentType)) {
+      return null;
+    }
+
+    const bytes = new Uint8Array(await imageResponse.arrayBuffer());
+    if (bytes.length < MIN_IMAGE_BYTES || !looksLikeImage(bytes, contentType)) {
+      return null;
+    }
+
+    return { bytes, contentType };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const imageUrl = searchParams.get('url');
@@ -89,41 +170,29 @@ export async function GET(request: Request) {
     return fallback();
   }
 
-  if (!['http:', 'https:'].includes(target.protocol) || isBlockedHost(target.hostname)) {
+  if (
+    !['http:', 'https:'].includes(target.protocol) ||
+    isBlockedHost(target.hostname)
+  ) {
     return fallback();
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  const url = target.toString();
+  const referer = refererFor(target);
 
-  try {
-    const imageResponse = await fetch(target.toString(), {
-      signal: controller.signal,
-      headers: {
-        Referer: refererFor(target),
-        'User-Agent': UA,
-        Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      },
-    });
-
-    const contentType = imageResponse.headers.get('content-type') || '';
-
-    // 豆瓣反爬会返回 418 且 content-type 伪装成 image/jpeg，需按内容类型再校验
-    if (
-      !imageResponse.ok ||
-      !imageResponse.body ||
-      !contentType.toLowerCase().startsWith('image/')
-    ) {
-      return fallback();
+  // 首屏并发取图时上游偶发抖动 / 超时，重试一次可显著降低占位图出现概率
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const image = await fetchImage(url, referer);
+    if (image) {
+      return new Response(image.bytes, {
+        status: 200,
+        headers: new Headers({
+          'Content-Type': image.contentType,
+          ...CACHE_HEADERS,
+        }),
+      });
     }
-
-    return new Response(imageResponse.body, {
-      status: 200,
-      headers: new Headers({ 'Content-Type': contentType, ...CACHE_HEADERS }),
-    });
-  } catch {
-    return fallback();
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  return fallback();
 }
