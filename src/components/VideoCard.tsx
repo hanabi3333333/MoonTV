@@ -204,10 +204,16 @@ export default function VideoCard({
 
   const handleClick = useCallback(() => {
     if (from === 'douban') {
+      // 动漫榜单项把 B 站 season_id 带到播放页，供「本站无源」时兜底跳转
+      const biliId = actualDoubanId.startsWith('bili:')
+        ? actualDoubanId.slice(5)
+        : '';
       router.push(
         `/play?title=${encodeURIComponent(actualTitle.trim())}${
           actualYear ? `&year=${actualYear}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}`
+        }${actualSearchType ? `&stype=${actualSearchType}` : ''}${
+          biliId ? `&bili=${encodeURIComponent(biliId)}` : ''
+        }`
       );
     } else if (actualSource && actualId) {
       router.push(
@@ -230,6 +236,7 @@ export default function VideoCard({
     isAggregate,
     actualQuery,
     actualSearchType,
+    actualDoubanId,
   ]);
 
   const config = useMemo(() => {
@@ -353,7 +360,11 @@ export default function VideoCard({
         {/* 豆瓣链接 */}
         {config.showDoubanLink && actualDoubanId && (
           <a
-            href={`https://movie.douban.com/subject/${actualDoubanId}`}
+            href={
+              actualDoubanId.startsWith('bili:')
+                ? `https://www.bilibili.com/bangumi/play/ss${actualDoubanId.slice(5)}`
+                : `https://movie.douban.com/subject/${actualDoubanId}`
+            }
             target='_blank'
             rel='noopener noreferrer'
             onClick={(e) => e.stopPropagation()}

@@ -22,7 +22,12 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { SearchResult } from '@/lib/types';
-import { getVideoResolutionFromM3u8, processImageUrl } from '@/lib/utils';
+import {
+  buildSearchQueries,
+  getVideoResolutionFromM3u8,
+  isTitleMatch,
+  processImageUrl,
+} from '@/lib/utils';
 
 import EpisodeSelector from '@/components/EpisodeSelector';
 import PageLayout from '@/components/PageLayout';
@@ -101,6 +106,12 @@ function PlayPageClient() {
   // 搜索所需信息
   const [searchTitle] = useState(searchParams.get('stitle') || '');
   const [searchType] = useState(searchParams.get('stype') || '');
+
+  // 动漫榜单带入的 B 站 season_id，仅用于「本站无源」时兜底跳转
+  const [biliSeasonId] = useState(() => {
+    const v = searchParams.get('bili') || '';
+    return /^\d+$/.test(v) ? v : ''; // 只接受纯数字，避免拼出异常链接
+  });
 
   // 是否需要优选
   const [needPrefer, setNeedPrefer] = useState(
@@ -627,21 +638,50 @@ function PlayPageClient() {
         }
         const data = await response.json();
 
-        // 处理搜索结果，根据规则过滤
-        const results = data.results.filter(
+        const matchYearAndType = (result: SearchResult) =>
+          (videoYearRef.current
+            ? result.year.toLowerCase() === videoYearRef.current.toLowerCase()
+            : true) &&
+          (searchType
+            ? (searchType === 'tv' && result.episodes.length > 1) ||
+              (searchType === 'movie' && result.episodes.length === 1)
+            : true);
+
+        // 保持原有精确匹配优先，有结果就直接返回，零回归
+        const results = (data.results || []).filter(
           (result: SearchResult) =>
             result.title.replaceAll(' ', '').toLowerCase() ===
               videoTitleRef.current.replaceAll(' ', '').toLowerCase() &&
-            (videoYearRef.current
-              ? result.year.toLowerCase() === videoYearRef.current.toLowerCase()
-              : true) &&
-            (searchType
-              ? (searchType === 'tv' && result.episodes.length > 1) ||
-                (searchType === 'movie' && result.episodes.length === 1)
-              : true)
+            matchYearAndType(result)
         );
-        setAvailableSources(results);
-        return results;
+        if (results.length > 0) {
+          setAvailableSources(results);
+          return results;
+        }
+
+        // 精确匹配不到时逐级别名回退：换搜索词 + 放宽片名匹配
+        // 场景：榜单片名带「第二季 / XX篇」，资源站只用主标题收录
+        for (const fallbackQuery of buildSearchQueries(query).slice(1)) {
+          const fallbackResponse = await fetch(
+            `/api/search?q=${encodeURIComponent(fallbackQuery)}`
+          );
+          if (!fallbackResponse.ok) continue;
+          const fallbackData = await fallbackResponse.json();
+          const fallbackResults = (fallbackData.results || [])
+            .filter(
+              (result: SearchResult) =>
+                isTitleMatch(result.title, fallbackQuery) &&
+                matchYearAndType(result)
+            )
+            .slice(0, 20); // 限制候选数，避免优选测速过多
+          if (fallbackResults.length > 0) {
+            setAvailableSources(fallbackResults);
+            return fallbackResults;
+          }
+        }
+
+        setAvailableSources([]);
+        return [];
       } catch (err) {
         setSourceSearchError(err instanceof Error ? err.message : '搜索失败');
         setAvailableSources([]);
@@ -1710,12 +1750,24 @@ function PlayPageClient() {
                 </p>
               </div>
               <p className='text-sm text-gray-500 dark:text-gray-400'>
-                请检查网络连接或尝试刷新页面
+                {error.includes('未找到匹配结果') && biliSeasonId
+                  ? '本站暂未收录该片播放源，可前往 B 站观看'
+                  : '请检查网络连接或尝试刷新页面'}
               </p>
             </div>
 
             {/* 操作按钮 */}
             <div className='space-y-3'>
+              {error.includes('未找到匹配结果') && biliSeasonId && (
+                <a
+                  href={`https://www.bilibili.com/bangumi/play/ss${biliSeasonId}`}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='block w-full px-6 py-3 bg-gradient-to-r from-pink-500 to-rose-500 text-white rounded-xl font-medium hover:from-pink-600 hover:to-rose-600 transform hover:scale-105 transition-all duration-200 shadow-lg hover:shadow-xl'
+                >
+                  📺 去 B 站观看
+                </a>
+              )}
               <button
                 onClick={() =>
                   videoTitle

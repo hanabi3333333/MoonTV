@@ -137,7 +137,8 @@ export async function fetchDoubanCategories(
 export async function getDoubanCategories(
   params: DoubanCategoriesParams
 ): Promise<DoubanResult> {
-  if (shouldUseDoubanClient()) {
+  // 动漫榜单由服务端代理 B 站接口（浏览器直连会 CORS），即使配置了豆瓣代理也走服务端
+  if (shouldUseDoubanClient() && params.type !== 'tv_animation') {
     // 使用客户端代理获取（当设置了代理 URL 时）
     return fetchDoubanCategories(params);
   } else {

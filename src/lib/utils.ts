@@ -94,6 +94,45 @@ export function processDoubanUrl(originalUrl: string): string {
   return `${proxyUrl}${encodeURIComponent(originalUrl)}`;
 }
 
+/** 片名归一化：忽略空格、大小写与全半角括号差异 */
+export function normalizeTitle(title: string): string {
+  return (title || '')
+    .replace(/[\s\u3000]/g, '')
+    .replace(/[（]/g, '(')
+    .replace(/[）]/g, ')')
+    .toLowerCase();
+}
+
+/**
+ * 生成逐级降级的搜索词。资源站对番剧的命名常与榜单不一致：
+ * 「蜡笔小新 第二季」→「蜡笔小新」、「鬼灭之刃 刀匠村篇」→「鬼灭之刃」。
+ */
+export function buildSearchQueries(title: string): string[] {
+  const t = (title || '').trim();
+  if (!t) return [];
+  const noSeason = t
+    .replace(/第[一二三四五六七八九十百\d]+[季部篇].*$/, '')
+    .replace(/\s*[^\s]*篇\s*$/, '')
+    .replace(/[～~].*$/, '')
+    .trim();
+  const head = t.split(/[\s～~]+/)[0].trim();
+  return Array.from(new Set([t, noSeason, head].filter(Boolean)));
+}
+
+/** 宽松片名匹配：精确相等，或降级后核心片名互相包含 */
+export function isTitleMatch(candidate: string, target: string): boolean {
+  const a = normalizeTitle(candidate);
+  const b = normalizeTitle(target);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const core = (s: string) => normalizeTitle(buildSearchQueries(s).pop() || s);
+  const ca = core(candidate);
+  const cb = core(target);
+  return (
+    ca.length >= 2 && cb.length >= 2 && (ca.includes(cb) || cb.includes(ca))
+  );
+}
+
 export function cleanHtmlTags(text: string): string {
   if (!text) return '';
   return text
