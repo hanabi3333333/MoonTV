@@ -125,6 +125,16 @@ function shouldSkipAuth(pathname: string): boolean {
     '/icons/',
     '/logo.png',
     '/screenshot.png',
+    // Service Worker 及其 workbox 依赖必须免认证。
+    // 否则未登录 / cookie 过期时 /sw.js 会 307 到登录页，浏览器拿到 HTML，
+    // SW 注册与更新直接失败（next-pwa 的 register 只会静默 catch）。
+    '/sw.js',
+    '/workbox-',
+    // 海报失败降级占位图。被拦截会返回登录页 HTML，<img> 解码失败，
+    // 表现就是破图标 + alt 片名，而不是「暂无海报」。
+    '/poster-fallback.svg',
+    // 构建期生成的版本号文件，供版本检查读取
+    '/VERSION.txt',
   ];
 
   return skipPaths.some((path) => pathname.startsWith(path));

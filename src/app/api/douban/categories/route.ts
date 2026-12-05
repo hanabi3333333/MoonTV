@@ -82,7 +82,10 @@ const BILI_INDEX_API = 'https://api.bilibili.com/pgc/season/index/result';
 const BILI_RANK_API = 'https://api.bilibili.com/pgc/web/rank/list';
 // 与 douban/page.tsx 的 pageLimit: 25 保持一致，改这里必须同步改前端翻页步长
 const ANIME_PAGE_SIZE = 25;
-const BILI_TIMEOUT_MS = 6000;
+// 单次上游超时 4s：index 4s + rank 4s = 最坏 8s，必须小于 next-pwa 默认
+// /api/* 规则的 networkTimeoutSeconds(10s)。否则 SW 会在 10s 时回退旧缓存
+// （可能是「22 条」的降级响应），服务端算出的正确结果被直接丢弃。
+const BILI_TIMEOUT_MS = 4000;
 // 降级响应短缓存：上游恢复后最多 60s 就能自动切回 B 站
 const DEGRADED_CACHE_SECONDS = 60;
 const RANK_CACHE_MS = 5 * 60 * 1000;
@@ -116,10 +119,25 @@ function getAnimeSource(): string {
   return (process.env.ANIME_RANK_SOURCE || 'auto').toLowerCase();
 }
 
-/** 可选中转：把 B 站请求转发到部署环境能访问的出口 */
+/**
+ * 可选中转：把 B 站请求转发到部署环境能访问的出口。
+ *
+ * Cloudflare Pages / Workers 的机房 IP 被 api.bilibili.com 整段封锁（-412），
+ * 换 UA、Referer、换端点都无效；Cloudflare 的 fetch 还会强制注入无法过滤的
+ * cf-connecting-ip / cf-ipcountry / cf-worker 头。唯一可行的服务端解法就是把请求
+ * 交给一个非 Cloudflare 出口的中转。
+ *
+ * 格式：ANIME_RANK_PROXY=https://your-proxy.example/?url=
+ * 实际请求会变成 <proxy><encodeURIComponent(目标 URL)>，中转需原样返回 B 站的 JSON。
+ */
 function withProxy(url: string): string {
-  const proxy = process.env.ANIME_RANK_PROXY || '';
-  return proxy ? `${proxy}${encodeURIComponent(url)}` : url;
+  const proxy = (process.env.ANIME_RANK_PROXY || '').trim();
+  if (!proxy) return url;
+  if (!/^https?:\/\//i.test(proxy)) {
+    console.warn('[anime] ANIME_RANK_PROXY 不是 http(s) 地址，已忽略');
+    return url;
+  }
+  return `${proxy}${encodeURIComponent(url)}`;
 }
 
 /** getCacheTime 读配置，在 edge 环境失败时不能拖垮整个榜单 */
@@ -309,8 +327,34 @@ export async function GET(request: Request) {
         },
       });
     }
+
+    // 深分页（start > 0）且 B 站全部失败：必须返回空列表，绝不能降级到豆瓣。
+    // 豆瓣动漫池只有 22 条且 id / 封面 / 标题风格都不同，混进已加载的 B 站列表
+    // 后面会出现「前 100 条 B 站番剧 + 突然 22 条豆瓣动漫」的错乱观感。
+    if (pageStart > 0) {
+      const response: DoubanResult = {
+        code: 200,
+        message: '获取成功',
+        list: [],
+        hasMore: false,
+        source: 'exhausted',
+      };
+      return NextResponse.json(response, {
+        headers: {
+          'X-Anime-Source': 'exhausted',
+          'X-Anime-Has-More': 'false',
+          // 空结果不能被长缓存固化，否则上游恢复后仍翻不动
+          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+          'CDN-Cache-Control': 'no-store',
+          'Vercel-CDN-Cache-Control': 'no-store',
+        },
+      });
+    }
+
     console.warn(
-      `[anime] 所有 B 站源均失败，降级回豆瓣（该分类豆瓣池仅 22 条）`
+      `[anime] 所有 B 站源均失败，降级回豆瓣（该分类豆瓣池仅 22 条）。` +
+        `若部署在 Cloudflare Pages / Workers，出口 IP 会被 api.bilibili.com 整段封锁(-412)，` +
+        `需配置 ANIME_RANK_PROXY 指向可访问 B 站的中转`
     );
   }
 
