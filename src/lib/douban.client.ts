@@ -144,8 +144,11 @@ export async function getDoubanCategories(
   } else {
     // 使用服务端 API（当没有设置代理 URL 时）
     const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
+    // 动漫请求带版本号：旧构建曾把「22 条豆瓣降级结果」按 cacheTime(7200s)
+    // 缓存在 CDN / 浏览器里，加参数可让本次部署立即拿到新结果，无需手动清缓存
+    const cacheBust = type === 'tv_animation' ? '&_av=2' : '';
     const response = await fetch(
-      `/api/douban/categories?kind=${kind}&category=${category}&type=${type}&limit=${pageLimit}&start=${pageStart}`
+      `/api/douban/categories?kind=${kind}&category=${category}&type=${type}&limit=${pageLimit}&start=${pageStart}${cacheBust}`
     );
 
     if (!response.ok) {

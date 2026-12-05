@@ -177,7 +177,9 @@ function DoubanPageClient() {
 
       if (data.code === 200) {
         setDoubanData(data.list);
-        setHasMore(data.list.length === 25);
+        // 服务端返回真实 hasMore（B 站 has_next / 豆瓣 total），
+        // 不再靠硬编码 25 猜；旧响应无该字段时回退到按页大小判断
+        setHasMore(data.hasMore ?? data.list.length === 25);
         setLoading(false);
       } else {
         throw new Error(data.message || '获取数据失败');
@@ -264,7 +266,7 @@ function DoubanPageClient() {
 
           if (data.code === 200) {
             setDoubanData((prev) => [...prev, ...data.list]);
-            setHasMore(data.list.length === 25);
+            setHasMore(data.hasMore ?? data.list.length === 25);
           } else {
             throw new Error(data.message || '获取数据失败');
           }

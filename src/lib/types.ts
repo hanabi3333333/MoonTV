@@ -109,6 +109,10 @@ export interface DoubanResult {
   code: number;
   message: string;
   list: DoubanItem[];
+  /** 服务端给出的「是否还有下一页」；缺失时前端回退为按页大小判断 */
+  hasMore?: boolean;
+  /** 实际数据来源，便于排查降级：bili-index / bili-rank / douban */
+  source?: string;
 }
 
 // 跳过片头片尾配置数据结构
