@@ -431,6 +431,8 @@ function DoubanPageClient() {
                       rate={item.rate}
                       year={item.year}
                       type={type === 'movie' ? 'movie' : ''} // 电影类型严格控制，tv 不控
+                      // 无限滚动列表很深，只让首屏前 12 张立即加载
+                      eager={index < 12}
                     />
                   </div>
                 ))}

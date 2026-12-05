@@ -35,6 +35,8 @@ interface VideoCardProps {
   rate?: string;
   items?: SearchResult[];
   type?: string;
+  /** 是否立即加载海报；长列表可按索引只让前 N 张为 true */
+  eager?: boolean;
 }
 
 export default function VideoCard({
@@ -54,6 +56,7 @@ export default function VideoCard({
   rate,
   items,
   type = '',
+  eager = true,
 }: VideoCardProps) {
   const router = useRouter();
   const [favorited, setFavorited] = useState(false);
@@ -137,13 +140,25 @@ export default function VideoCard({
       ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}_r=1`
       : baseSrc;
 
-  // 只做一件事：缓存命中导致 load 事件丢失时，清掉下层骨架屏动画。
-  // 重试交给代理 + onError，这里不再设定时器，避免与代理自身的重试叠加。
-  // 图片显隐完全不依赖它——即使它没跑，加载完的图片也会直接盖住骨架屏。
+  // 缓存命中导致 load 事件丢失时清掉下层骨架屏动画。图片显隐完全不依赖它。
   useEffect(() => {
     const img = posterBoxRef.current?.querySelector('img');
     if (img?.complete && img.naturalWidth > 0) setSkeletonVisible(false);
   }, [imageSrc]);
+
+  // Blink/Edge 的 LazyImages 干预会把图片替换成占位符并推迟 load 事件，
+  // 此时 onError 和代理重试都不会触发（请求根本没发出）。10s 后仍未完成就换 URL 重取一次。
+  // 10s > 代理最坏耗时（4s x 2），不会与代理自身的重试打架。
+  useEffect(() => {
+    if (!skeletonVisible || retried || imageError) return;
+    const timer = setTimeout(() => {
+      const img = posterBoxRef.current?.querySelector('img');
+      if (img && !img.complete) {
+        setImageStatus((s) => ({ ...s, retried: true }));
+      }
+    }, 10000);
+    return () => clearTimeout(timer);
+  }, [imageSrc, skeletonVisible, retried, imageError]);
 
   // 获取收藏状态
   useEffect(() => {
@@ -332,6 +347,9 @@ export default function VideoCard({
           fill
           className='object-cover text-transparent'
           referrerPolicy='no-referrer'
+          // Next.js 默认 loading='lazy'，会被 Blink/Edge 干预成占位符且推迟 load 事件，
+          // 正是「个别海报不显示、刷新才出现」的直接原因；默认改为 eager。
+          loading={eager ? 'eager' : 'lazy'}
           onLoad={() => setSkeletonVisible(false)}
           onError={() =>
             setImageStatus((s) =>

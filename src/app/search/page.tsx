@@ -300,7 +300,7 @@ function SearchPageClient() {
                 className='justify-start grid grid-cols-3 gap-x-2 gap-y-14 sm:gap-y-20 px-0 sm:px-2 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8'
               >
                 {viewMode === 'agg'
-                  ? aggregatedResults.map(([mapKey, group]) => {
+                  ? aggregatedResults.map(([mapKey, group], index) => {
                       return (
                         <div key={`agg-${mapKey}`} className='w-full'>
                           <VideoCard
@@ -311,11 +311,12 @@ function SearchPageClient() {
                                 ? searchQuery.trim()
                                 : ''
                             }
+                            eager={index < 12}
                           />
                         </div>
                       );
                     })
-                  : searchResults.map((item) => (
+                  : searchResults.map((item, index) => (
                       <div
                         key={`all-${item.source}-${item.id}`}
                         className='w-full'
@@ -336,6 +337,7 @@ function SearchPageClient() {
                           year={item.year}
                           from='search'
                           type={item.episodes.length > 1 ? 'tv' : 'movie'}
+                          eager={index < 12}
                         />
                       </div>
                     ))}
