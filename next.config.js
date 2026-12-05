@@ -69,6 +69,18 @@ const withPWA = require('next-pwa')({
   disable: process.env.NODE_ENV === 'development',
   register: true,
   skipWaiting: true,
+  // 代理 URL 结尾是 encode 后的 .jpg/.webp，会命中 next-pwa 默认图片规则
+  // StaleWhileRevalidate：先返回缓存里的旧响应、再后台更新，
+  // 表现就是「第一次不显示、刷新才出现」，且服务端的 no-store / 502 都管不到 SW 缓存。
+  // 显式让代理请求只走网络；其余资源保留默认规则。
+  runtimeCaching: [
+    {
+      urlPattern: /\/api\/image-proxy(?:\?|$)/i,
+      handler: 'NetworkOnly',
+      options: {},
+    },
+    ...require('next-pwa/cache'),
+  ],
 });
 
 module.exports = withPWA(nextConfig);

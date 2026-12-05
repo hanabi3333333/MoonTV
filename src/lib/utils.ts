@@ -10,50 +10,30 @@ import Hls from 'hls.js';
 export const BUILTIN_IMAGE_PROXY = '/api/image-proxy?url=';
 
 /**
- * 获取图片代理 URL 设置。
- * 优先级：浏览器本地设置 > window.RUNTIME_CONFIG.IMAGE_PROXY > 内置代理。
- * SSR 阶段同样返回内置代理，保证首屏 HTML 与客户端 hydration 一致。
+ * 图片代理前缀在 SSR 与客户端 hydration 必须完全一致。
+ * 旧实现里客户端读 localStorage / window.RUNTIME_CONFIG，而服务端只能返回内置代理：
+ * 用户一旦在设置里改过（尤其「重置设置」会写入 enableImageProxy=false），
+ * 首屏 img src 就会在 hydration 后被替换，已发出的请求被取消并重连，
+ * 表现为个别海报偶发空白。内置代理本身已解决防盗链，这里两端统一返回它。
  */
 export function getImageProxyUrl(): string {
-  if (typeof window === 'undefined') return BUILTIN_IMAGE_PROXY;
-
-  // 显式关闭时返回空串，交由调用方直连原图
-  const enableImageProxy = localStorage.getItem('enableImageProxy');
-  if (enableImageProxy !== null && !JSON.parse(enableImageProxy)) {
-    return '';
-  }
-
-  const localImageProxy = localStorage.getItem('imageProxyUrl');
-  if (localImageProxy != null) {
-    return localImageProxy.trim() || BUILTIN_IMAGE_PROXY;
-  }
-
-  const serverImageProxy = (window as any).RUNTIME_CONFIG?.IMAGE_PROXY;
-  return serverImageProxy && serverImageProxy.trim()
-    ? serverImageProxy.trim()
-    : BUILTIN_IMAGE_PROXY;
+  return BUILTIN_IMAGE_PROXY;
 }
 
 /**
  * 处理图片 URL。
- * - 绝对 http(s) 图片默认走服务端代理，解决图床防盗链；
- * - 相对路径 / data URI 保持原样，不做二次包装；
- * - 仅在不走代理（用户显式关闭）时把 http 升级为 https，避免混合内容拦截；
- *   走代理时保留原协议，因为服务端 fetch 不受浏览器混合内容限制。
+ * - 绝对 http(s) 图片一律走内置服务端代理，解决图床防盗链；
+ * - 相对路径 / data URI 保持原样；
+ * - 末尾追加 _ip=1：encodeURIComponent 后的原图 URL 仍以 .jpg/.webp 结尾，
+ *   会命中 next-pwa 默认图片规则 StaleWhileRevalidate（先返回旧缓存、后台更新），
+ *   正是「第一次不显示、刷新才出现」的根因；加参数后不再命中该规则。
  */
 export function processImageUrl(originalUrl: string): string {
   if (!originalUrl) return originalUrl;
   if (!/^https?:\/\//i.test(originalUrl)) return originalUrl;
 
-  const proxyUrl = getImageProxyUrl();
-  if (!proxyUrl) {
-    return originalUrl.startsWith('http://')
-      ? `https://${originalUrl.slice('http://'.length)}`
-      : originalUrl;
-  }
-  if (originalUrl.startsWith(proxyUrl)) return originalUrl;
-
-  return `${proxyUrl}${encodeURIComponent(originalUrl)}`;
+  // 前缀恒为 '/api/image-proxy?url='（自带 ?），因此尾随参数固定用 & 拼接
+  return `${getImageProxyUrl()}${encodeURIComponent(originalUrl)}&_ip=1`;
 }
 
 /**
