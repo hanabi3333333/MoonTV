@@ -58,13 +58,14 @@ export default function VideoCard({
   const router = useRouter();
   const [favorited, setFavorited] = useState(false);
 
-  // 图片状态与海报地址绑定，海报切换时在渲染期同步（不进 useEffect）。
-  // 这样首次挂载不会有一个 effect 把已经提前触发的 onLoad 结果覆盖掉。
+  // 图片是否显示完全不交给 React 状态：<img> 恒定可见，骨架屏只是下层占位。
+  // 这样缓存命中 / hydration / load 事件丢失等任何时序问题都不会把海报藏起来。
   const [imageStatus, setImageStatus] = useState(() => ({
     src: items?.[0]?.poster ?? poster,
-    loading: true,
     error: false,
+    retried: false,
   }));
+  const [skeletonVisible, setSkeletonVisible] = useState(true);
   const posterBoxRef = useRef<HTMLDivElement | null>(null);
 
   const isAggregate = from === 'search' && !!items?.length;
@@ -120,46 +121,29 @@ export default function VideoCard({
       : 'tv'
     : type;
 
-  // 海报变化时立即重置状态，避免卡片复用时沿用上一张海报的加载/失败状态。
-  // 放在渲染期而不是 useEffect：effect 会在首次挂载时无条件把 isLoading 改回 true，
-  // 而缓存命中的图片往往在 hydration 前就 load 完了，之后不会再触发第二次 load，
-  // 结果就是图片被永久留在 opacity-0，刷新后才显示。
+  // 海报变化时立即重置（渲染期同步），避免卡片复用沿用上一张海报的失败/重试状态
   if (imageStatus.src !== actualPoster) {
-    setImageStatus({ src: actualPoster, loading: true, error: false });
+    setImageStatus({ src: actualPoster, error: false, retried: false });
+    setSkeletonVisible(true);
   }
 
-  const isLoading = imageStatus.loading;
   const imageError = imageStatus.error;
+  const retried = imageStatus.retried;
+  const baseSrc = processImageUrl(imageStatus.src);
+  // 上游偶发失败时换一个 URL 重试一次。代理失败响应是 no-store，重试会真正重取上游。
   const imageSrc = imageError
     ? '/poster-fallback.svg'
-    : processImageUrl(imageStatus.src);
+    : retried
+      ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}_r=1`
+      : baseSrc;
 
-  // 缓存命中时浏览器可能在 React 接管之前就完成了加载，load 事件会丢失。
-  // 直接读 <img> 的真实状态补上；再留一个超时兜底，保证骨架屏不会永久遮住海报。
+  // 只做一件事：缓存命中导致 load 事件丢失时，清掉下层骨架屏动画。
+  // 重试交给代理 + onError，这里不再设定时器，避免与代理自身的重试叠加。
+  // 图片显隐完全不依赖它——即使它没跑，加载完的图片也会直接盖住骨架屏。
   useEffect(() => {
     const img = posterBoxRef.current?.querySelector('img');
-    if (img?.complete) {
-      if (img.naturalWidth > 0) {
-        setImageStatus((s) => (s.loading ? { ...s, loading: false } : s));
-      } else if (!imageError) {
-        setImageStatus((s) => ({ ...s, loading: false, error: true }));
-      }
-      return;
-    }
-
-    // 极端情况（load / error 事件都丢失）：最多 4s 后直接显示，失败则切占位图
-    const timer = setTimeout(() => {
-      const current = posterBoxRef.current?.querySelector('img');
-      setImageStatus((s) => {
-        if (!s.loading) return s;
-        if (current?.complete && current.naturalWidth === 0 && !s.error) {
-          return { ...s, loading: false, error: true };
-        }
-        return { ...s, loading: false };
-      });
-    }, 4000);
-    return () => clearTimeout(timer);
-  }, [imageSrc, imageError]);
+    if (img?.complete && img.naturalWidth > 0) setSkeletonVisible(false);
+  }, [imageSrc]);
 
   // 获取收藏状态
   useEffect(() => {
@@ -333,24 +317,25 @@ export default function VideoCard({
         ref={posterBoxRef}
         className='relative aspect-[2/3] overflow-hidden rounded-lg'
       >
-        {/* 骨架屏 */}
-        {isLoading && <ImagePlaceholder aspectRatio='aspect-[2/3]' />}
-        {/* 图片 */}
+        {/* 骨架屏是下层背景：即使 load 事件丢失、onLoad 没跑，也只是多一层动画，
+            已加载的图片会直接盖住它，永远不会出现「图片被状态藏起来」的空白。 */}
+        {skeletonVisible && (
+          <div className='absolute inset-0'>
+            <ImagePlaceholder aspectRatio='aspect-[2/3]' />
+          </div>
+        )}
+        {/* 图片恒定可见；text-transparent 避免未加载时露出 alt 破图标文字 */}
         <Image
           key={imageSrc}
           src={imageSrc}
           alt={imageError ? '' : actualTitle}
           fill
-          className={`object-cover ${isLoading ? 'opacity-0' : 'opacity-100'}`}
+          className='object-cover text-transparent'
           referrerPolicy='no-referrer'
-          onLoad={() =>
-            setImageStatus((s) => (s.loading ? { ...s, loading: false } : s))
-          }
+          onLoad={() => setSkeletonVisible(false)}
           onError={() =>
             setImageStatus((s) =>
-              s.loading || !s.error
-                ? { ...s, loading: false, error: true }
-                : s
+              s.error ? s : s.retried ? { ...s, error: true } : { ...s, retried: true }
             )
           }
         />

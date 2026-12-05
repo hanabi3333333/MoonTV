@@ -33,22 +33,15 @@ const NO_STORE_HEADERS = {
   Pragma: 'no-cache',
 };
 
-const UPSTREAM_TIMEOUT_MS = 7000;
+const UPSTREAM_TIMEOUT_MS = 4000;
 const MAX_ATTEMPTS = 2;
 const MIN_IMAGE_BYTES = 128;
-const ALLOWED_IMAGE_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-  'image/avif',
-  'image/svg+xml',
-  'image/bmp',
-  'image/x-icon',
-]);
 
 function fallback(): Response {
-  return new Response(FALLBACK_SVG, { status: 200, headers: NO_STORE_HEADERS });
+  // 必须用非 2xx：返回 200 + 占位 SVG 会被 <img> 当成「加载成功」而触发 onLoad，
+  // 前端就再也没有机会自动重试，偶发失败直接固化成「暂无海报」，只能靠刷新解决。
+  // 502 会触发 onError，前端换 URL 重试一次，仍失败才降级到本地占位图。
+  return new Response(FALLBACK_SVG, { status: 502, headers: NO_STORE_HEADERS });
 }
 
 /** 阻断内网 / 云元数据地址，避免该端点被当作 SSRF 跳板 */
@@ -116,10 +109,10 @@ function looksLikeImage(bytes: Uint8Array, contentType: string): boolean {
   return !/^\s*(<!doctype|<html|\{|<)/i.test(head);
 }
 
-async function fetchImage(
-  url: string,
-  referer: string
-): Promise<{ bytes: Uint8Array; contentType: string } | null> {
+type FetchedImage = { bytes: Uint8Array; contentType: string };
+type FetchResult = { image: FetchedImage | null; retryable: boolean };
+
+async function fetchImage(url: string, referer: string): Promise<FetchResult> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
@@ -133,23 +126,32 @@ async function fetchImage(
       },
     });
 
+    // 4xx 是图床明确拒绝（418 / 403 / 404），重试不会改变结果，别白等一个超时周期
+    if (imageResponse.status >= 400 && imageResponse.status < 500) {
+      return { image: null, retryable: false };
+    }
+
     const contentType = (imageResponse.headers.get('content-type') || '')
       .split(';')[0]
       .trim()
       .toLowerCase();
 
-    if (!imageResponse.ok || !ALLOWED_IMAGE_TYPES.has(contentType)) {
-      return null;
+    // 只要求声明为图片，具体是不是真图片交给下面的魔数/长度校验，
+    // 避免固定白名单误杀小众图床（image/jpg、image/heic 等）
+    if (!imageResponse.ok || !contentType.startsWith('image/')) {
+      return { image: null, retryable: true };
     }
 
     const bytes = new Uint8Array(await imageResponse.arrayBuffer());
+    // 内容确定不是图片（含 418 伪装成 image/jpeg 的 14B 错误页），重试无意义
     if (bytes.length < MIN_IMAGE_BYTES || !looksLikeImage(bytes, contentType)) {
-      return null;
+      return { image: null, retryable: false };
     }
 
-    return { bytes, contentType };
+    return { image: { bytes, contentType }, retryable: false };
   } catch {
-    return null;
+    // 超时 / 网络抖动才值得重试
+    return { image: null, retryable: true };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -180,9 +182,9 @@ export async function GET(request: Request) {
   const url = target.toString();
   const referer = refererFor(target);
 
-  // 首屏并发取图时上游偶发抖动 / 超时，重试一次可显著降低占位图出现概率
+  // 首屏并发取图时上游偶发抖动 / 超时，只对「可重试」的失败再试一次
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const image = await fetchImage(url, referer);
+    const { image, retryable } = await fetchImage(url, referer);
     if (image) {
       return new Response(image.bytes, {
         status: 200,
@@ -192,6 +194,7 @@ export async function GET(request: Request) {
         }),
       });
     }
+    if (!retryable) break;
   }
 
   return fallback();
